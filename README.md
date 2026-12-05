@@ -42,7 +42,7 @@ They're all at the top of `spheroid.py`.
 |---|---|---|
 | `R0` | 5 um | radius of a new cell |
 | `DAUGHTER_DISTANCE` | 1.5 | how far apart new daughter cells are placed (in R0) |
-| `K_COLLISION` | 3200 | strength of the push between cells (picked from a sweep of K values) |
+| `K_COLLISION` | 5000 | strength of the push between cells (picked from a sweep of K values) |
 | `FRICTION` | 20 | friction that slows cells down |
 | `BOX` | 1200 um | size of the square box |
 | `GRID_SPACING` | 5 um | spacing of the nutrient grid |
