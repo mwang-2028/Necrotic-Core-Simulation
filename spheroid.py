@@ -3,6 +3,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation, PillowWriter
 from matplotlib.collections import EllipseCollection
+from scipy import sparse
+from scipy.sparse.linalg import spsolve
 from scipy.spatial import cKDTree
 
 
@@ -12,7 +14,7 @@ K_GROW = (R_MAX - R0) / 18.0
 GROW_SPREAD = 0.25
 DAUGHTER_DISTANCE = 1.5
 
-K_COLLISION = 5000.0
+K_COLLISION = 3200.0
 FRICTION = 20.0
 FRICTION_POWER = 1
 MASS = 1.0
@@ -22,7 +24,10 @@ GRID_SPACING = 5.0
 GRID_N = int(round(BOX / GRID_SPACING)) + 1
 NUTRIENT_START = 1.0
 CONSUMPTION = 0.02
-STARVE_THRESHOLD = 1.0
+STARVE_THRESHOLD = 0.2
+NUTRIENT_DIFFUSION = 600.0 * 3600
+CELL_PERMEABILITY = 0.0
+NUTRIENT_DT = 1.0
 T_DEAD = 12.0
 T_DEAD_SD = 3.0
 
@@ -130,9 +135,9 @@ def move(cells):
     cells["y"] += cells["vy"] * DT
 
 
-def covered_points(cells, ids):
-    x, y, r = cells["x"][ids], cells["y"][ids], cells["r"][ids]
-    reach = int(np.ceil(R_MAX / GRID_SPACING + 0.5))
+def covered_points(cells, ids, margin=0.0):
+    x, y, r = cells["x"][ids], cells["y"][ids], cells["r"][ids] + margin
+    reach = int(np.ceil((R_MAX + margin) / GRID_SPACING + 0.5))
     steps = np.arange(-reach, reach + 1)
     ox, oy = np.meshgrid(steps, steps)
     ox, oy = ox.ravel(), oy.ravel()
@@ -152,16 +157,49 @@ def feed(cells, nutrients):
     alive = np.nonzero(cells["alive"])[0]
     if len(alive) == 0:
         return
-    owner, point = covered_points(cells, alive)
+    owner, point = covered_points(cells, alive, GRID_SPACING)
     u = nutrients.reshape(-1)
-    eaters = np.bincount(point, minlength=u.size)
-    u -= CONSUMPTION * DT * eaters
+
+    sharing = np.bincount(point, minlength=u.size)
+    share = u[point] / sharing[point]
+    reachable = np.bincount(owner, weights=share, minlength=len(alive))
+    need = CONSUMPTION * DT * np.pi * cells["r"][alive]**2 / GRID_SPACING**2
+    eaten = np.minimum(need, reachable)
+    fraction = np.divide(eaten, reachable, out=np.zeros_like(eaten), where=reachable > 0)
+
+    level = (np.bincount(owner, weights=u[point], minlength=len(alive))
+             / np.bincount(owner, minlength=len(alive)))
+    u -= np.bincount(point, weights=share * fraction[owner], minlength=u.size)
     np.maximum(u, 0, out=u)
 
-    food = np.bincount(owner, weights=u[point], minlength=len(alive))
-    starve = np.where(food < STARVE_THRESHOLD, cells["starve"][alive] + DT, 0.0)
+    starve = np.where(level < STARVE_THRESHOLD, cells["starve"][alive] + DT, 0.0)
     cells["starve"][alive] = starve
     cells["alive"][alive[starve >= cells["t_dead"][alive]]] = False
+
+
+def diffuse(cells, nutrients):
+    permeability = np.ones(GRID_N * GRID_N)
+    _, point = covered_points(cells, np.arange(len(cells["x"])))
+    permeability[point] = CELL_PERMEABILITY
+    permeability = permeability.reshape(GRID_N, GRID_N)
+
+    index = np.arange(GRID_N * GRID_N).reshape(GRID_N, GRID_N)
+    a, b = permeability[1:, :], permeability[:-1, :]
+    c, d = permeability[:, 1:], permeability[:, :-1]
+    between = np.concatenate([
+        (2 * a * b / np.maximum(a + b, 1e-12)).ravel(),
+        (2 * c * d / np.maximum(c + d, 1e-12)).ravel(),
+    ]) * NUTRIENT_DIFFUSION * NUTRIENT_DT / GRID_SPACING**2
+    p = np.concatenate([index[1:, :].ravel(), index[:, 1:].ravel()])
+    q = np.concatenate([index[:-1, :].ravel(), index[:, :-1].ravel()])
+
+    n = GRID_N * GRID_N
+    diagonal = 1 + np.bincount(p, between, n) + np.bincount(q, between, n)
+    rows = np.concatenate([p, q, np.arange(n)])
+    cols = np.concatenate([q, p, np.arange(n)])
+    values = np.concatenate([-between, -between, diagonal])
+    matrix = sparse.csc_matrix((values, (rows, cols)), shape=(n, n))
+    nutrients[:] = np.maximum(spsolve(matrix, nutrients.reshape(-1)), 0).reshape(GRID_N, GRID_N)
 
 
 def measure(cells, hour):
@@ -191,6 +229,7 @@ def run_simulation(target_cells=TARGET_CELLS, max_hours=MAX_HOURS, seed=1,
     history, snapshots, frames = [], {}, []
     waiting = sorted(snapshot_counts)
     steps_per_hour = round(1 / DT)
+    steps_per_diffusion = max(1, round(NUTRIENT_DT / DT))
 
     step = 0
     while True:
@@ -215,6 +254,8 @@ def run_simulation(target_cells=TARGET_CELLS, max_hours=MAX_HOURS, seed=1,
         move(cells)
         feed(cells, nutrients)
         step += 1
+        if step % steps_per_diffusion == 0:
+            diffuse(cells, nutrients)
 
     history.append(measure(cells, step * DT))
     if frame_every:
