@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation, PillowWriter
 from matplotlib.collections import EllipseCollection
 from scipy import sparse
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import splu
 from scipy.spatial import cKDTree
 
 
@@ -14,7 +14,7 @@ K_GROW = (R_MAX - R0) / 18.0
 GROW_SPREAD = 0.25
 DAUGHTER_DISTANCE = 1.5
 
-K_COLLISION = 5000.0
+K_COLLISION = 6000.0
 FRICTION = 20.0
 FRICTION_POWER = 1
 MASS = 1.0
@@ -25,15 +25,18 @@ GRID_N = int(round(BOX / GRID_SPACING)) + 1
 NUTRIENT_START = 1.0
 CONSUMPTION = 0.02
 STARVE_THRESHOLD = 0.2
+DIVIDE_THRESHOLD = 0.2
 NUTRIENT_DIFFUSION = 600.0 * 3600
 CELL_PERMEABILITY = 0.0
 NUTRIENT_DT = 1.0
+FRESH_EDGE = True
 T_DEAD = 12.0
 T_DEAD_SD = 3.0
 
 DT = 0.01
 TARGET_CELLS = 5000
 MAX_HOURS = 1000
+SEED = 1
 
 
 def make_first_cell(rng):
@@ -47,6 +50,7 @@ def make_first_cell(rng):
         "alive": np.array([True]),
         "starve": np.zeros(1),
         "t_dead": survival_time(rng, 1),
+        "food": np.array([NUTRIENT_START]),
     }
 
 
@@ -60,11 +64,13 @@ def make_nutrients():
 
 def grow(cells):
     alive = cells["alive"]
-    cells["r"][alive] = np.minimum(cells["r"][alive] + cells["k"][alive] * DT, R_MAX)
+    speed = cells["k"][alive] * np.clip(cells["food"][alive] / NUTRIENT_START, 0, 1)
+    cells["r"][alive] = np.minimum(cells["r"][alive] + speed * DT, R_MAX)
 
 
 def divide(cells, rng):
-    ready = np.nonzero(cells["alive"] & (cells["r"] >= R_MAX))[0]
+    ready = np.nonzero(cells["alive"] & (cells["r"] >= R_MAX)
+                       & (cells["food"] >= DIVIDE_THRESHOLD))[0]
     if len(ready) == 0:
         return ready, ready
     r_daughter = cells["r"][ready] / np.sqrt(2)
@@ -81,6 +87,7 @@ def divide(cells, rng):
         "alive": np.ones(len(ready), dtype=bool),
         "starve": cells["starve"][ready].copy(),
         "t_dead": survival_time(rng, len(ready)),
+        "food": cells["food"][ready].copy(),
     }
     cells["r"][ready] = r_daughter
     cells["k"][ready] = K_GROW * (1 + GROW_SPREAD * rng.uniform(-1, 1, len(ready)))
@@ -172,6 +179,7 @@ def feed(cells, nutrients):
     u -= np.bincount(point, weights=share * fraction[owner], minlength=u.size)
     np.maximum(u, 0, out=u)
 
+    cells["food"][alive] = level
     starve = np.where(level < STARVE_THRESHOLD, cells["starve"][alive] + DT, 0.0)
     cells["starve"][alive] = starve
     cells["alive"][alive[starve >= cells["t_dead"][alive]]] = False
@@ -183,23 +191,43 @@ def diffuse(cells, nutrients):
     permeability[point] = CELL_PERMEABILITY
     permeability = permeability.reshape(GRID_N, GRID_N)
 
+    rate = NUTRIENT_DIFFUSION * NUTRIENT_DT / GRID_SPACING**2
     index = np.arange(GRID_N * GRID_N).reshape(GRID_N, GRID_N)
     a, b = permeability[1:, :], permeability[:-1, :]
     c, d = permeability[:, 1:], permeability[:, :-1]
     between = np.concatenate([
         (2 * a * b / np.maximum(a + b, 1e-12)).ravel(),
         (2 * c * d / np.maximum(c + d, 1e-12)).ravel(),
-    ]) * NUTRIENT_DIFFUSION * NUTRIENT_DT / GRID_SPACING**2
+    ]) * rate
     p = np.concatenate([index[1:, :].ravel(), index[:, 1:].ravel()])
     q = np.concatenate([index[:-1, :].ravel(), index[:, :-1].ravel()])
 
     n = GRID_N * GRID_N
-    diagonal = 1 + np.bincount(p, between, n) + np.bincount(q, between, n)
-    rows = np.concatenate([p, q, np.arange(n)])
-    cols = np.concatenate([q, p, np.arange(n)])
+    edge = np.zeros((GRID_N, GRID_N))
+    if FRESH_EDGE:
+        edge[0, :] += rate * permeability[0, :]
+        edge[-1, :] += rate * permeability[-1, :]
+        edge[:, 0] += rate * permeability[:, 0]
+        edge[:, -1] += rate * permeability[:, -1]
+    edge = edge.ravel()
+    linked = between > 0
+    p, q, between = p[linked], q[linked], between[linked]
+    free = edge > 0
+    free[p] = True
+    free[q] = True
+    number = np.cumsum(free) - 1
+    m = int(free.sum())
+    if m == 0:
+        return
+    p, q = number[p], number[q]
+    diagonal = 1 + edge[free] + np.bincount(p, between, m) + np.bincount(q, between, m)
+    rows = np.concatenate([p, q, np.arange(m)])
+    cols = np.concatenate([q, p, np.arange(m)])
     values = np.concatenate([-between, -between, diagonal])
-    matrix = sparse.csc_matrix((values, (rows, cols)), shape=(n, n))
-    nutrients[:] = np.maximum(spsolve(matrix, nutrients.reshape(-1)), 0).reshape(GRID_N, GRID_N)
+    matrix = sparse.csc_matrix((values, (rows, cols)), shape=(m, m))
+    solver = splu(matrix, permc_spec="MMD_AT_PLUS_A", options={"SymmetricMode": True})
+    u = nutrients.reshape(-1)
+    u[free] = np.maximum(solver.solve(u[free] + edge[free] * NUTRIENT_START), 0)
 
 
 def measure(cells, hour):
@@ -221,7 +249,12 @@ def measure(cells, hour):
     }
 
 
-def run_simulation(target_cells=TARGET_CELLS, max_hours=MAX_HOURS, seed=1,
+def touches_edge(cells):
+    reach = np.maximum(np.abs(cells["x"]), np.abs(cells["y"])) + cells["r"]
+    return bool((reach >= BOX / 2).any())
+
+
+def run_simulation(target_cells=TARGET_CELLS, max_hours=MAX_HOURS, seed=SEED,
                    snapshot_counts=(), frame_every=None, verbose=False):
     rng = np.random.default_rng(seed)
     cells = make_first_cell(rng)
@@ -245,8 +278,8 @@ def run_simulation(target_cells=TARGET_CELLS, max_hours=MAX_HOURS, seed=1,
         while waiting and len(cells["x"]) >= waiting[0]:
             snapshots[waiting.pop(0)] = (hour, {k: v.copy() for k, v in cells.items()},
                                          nutrients.copy())
-        too_big = history[-1]["radius"] > 0.45 * BOX
-        if len(cells["x"]) >= target_cells or hour >= max_hours or too_big:
+        hit_edge = touches_edge(cells)
+        if len(cells["x"]) >= target_cells or hour >= max_hours or hit_edge:
             break
 
         grow(cells)
@@ -261,7 +294,7 @@ def run_simulation(target_cells=TARGET_CELLS, max_hours=MAX_HOURS, seed=1,
     if frame_every:
         frames.append((step * DT, {k: v.copy() for k, v in cells.items()}, nutrients.copy()))
     return {"history": history, "snapshots": snapshots, "frames": frames, "final": cells,
-            "nutrients": nutrients}
+            "nutrients": nutrients, "hit_edge": hit_edge}
 
 
 def draw_cells(ax, cells, title, nutrients=None, reach=None):
@@ -377,6 +410,8 @@ if __name__ == "__main__":
           f"{end['dead']} dead), spheroid radius {end['radius']:.0f} um, "
           f"necrotic core radius {end['necrotic_radius']:.0f} um, "
           f"living rim width {end['rim_width']:.0f} um")
+    if run["hit_edge"]:
+        print("Stopped early because a cell touched the edge of the box")
     print("Saved results.csv, tracked_variables.png, snapshot.png, over_time.png and growth.gif")
 
     if SHOW_WINDOWS:
