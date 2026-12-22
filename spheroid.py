@@ -3,6 +3,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation, PillowWriter
 from matplotlib.collections import EllipseCollection
+from matplotlib.colors import LinearSegmentedColormap
 from scipy import sparse
 from scipy.sparse.linalg import splu
 from scipy.spatial import cKDTree
@@ -319,6 +320,77 @@ def draw_cells(ax, cells, title, nutrients=None, reach=None):
     return image
 
 
+def draw_summary(run, path, view):
+    cells, nutrients = run["final"], run["nutrients"]
+    x, y, r, alive, food = cells["x"], cells["y"], cells["r"], cells["alive"], cells["food"]
+    cx, cy = x.mean(), y.mean()
+    distance = np.hypot(x - cx, y - cy)
+    radius = (distance + r).max()
+    core = np.percentile(distance[~alive], 95) + R0 if (~alive).any() else 0.0
+    food_colors = LinearSegmentedColormap.from_list("food", ["#f2d16b", "#e46a3c", "#a3172b"])
+    edge = BOX / 2 + GRID_SPACING / 2
+    fig = plt.figure(figsize=(16, 5.4))
+    grid = fig.add_gridspec(1, 3, width_ratios=[1, 1, 1.1])
+
+    ax = fig.add_subplot(grid[0])
+    ax.imshow(nutrients.T, origin="lower", extent=(-edge, edge, -edge, edge), vmin=0,
+              vmax=NUTRIENT_START, cmap=LinearSegmentedColormap.from_list("bg", ["#ffffff", "#bcd7f2"]))
+    colors = np.where(alive[:, None], food_colors(np.clip(food / NUTRIENT_START, 0, 1))[:, :3],
+                      np.array([[0.35, 0.35, 0.35]]))
+    ax.add_collection(EllipseCollection(2 * r, 2 * r, np.zeros_like(r), units="xy",
+                                        offsets=np.column_stack([x, y]), offset_transform=ax.transData,
+                                        facecolors=colors, edgecolors="white", linewidths=0.15))
+    angle = np.linspace(0, 2 * np.pi, 300)
+    ax.plot(cx + radius * np.cos(angle), cy + radius * np.sin(angle), color="#333333", lw=1, ls="--")
+    ax.set_xlim(-view, view)
+    ax.set_ylim(-view, view)
+    ax.set_aspect("equal")
+    ax.set_xlabel("um")
+    ax.set_ylabel("um")
+    ax.set_title(f"{alive.sum()} living, {(~alive).sum()} dead")
+    fig.colorbar(plt.cm.ScalarMappable(cmap=food_colors, norm=plt.Normalize(0, 1)), ax=ax,
+                 fraction=0.046, label="nutrient around each living cell (grey = dead)")
+
+    ax = fig.add_subplot(grid[1])
+    image = ax.imshow(nutrients.T, origin="lower", extent=(-edge, edge, -edge, edge),
+                      cmap="Blues", vmin=0, vmax=NUTRIENT_START)
+    points = np.arange(GRID_N) * GRID_SPACING - BOX / 2
+    lines = ax.contour(points, points, nutrients.T, levels=[0.2, 0.5, 0.8], colors="#333333",
+                       linewidths=0.8)
+    ax.clabel(lines, fontsize=7)
+    ax.set_xlim(-view, view)
+    ax.set_ylim(-view, view)
+    ax.set_aspect("equal")
+    ax.set_xlabel("um")
+    ax.set_title("Nutrient (cells hidden)")
+    fig.colorbar(image, ax=ax, fraction=0.046, label="nutrient (1 = fresh medium)")
+
+    ax = fig.add_subplot(grid[2])
+    bins = np.arange(0, radius + 20, 20)
+    middle = (bins[1:] + bins[:-1]) / 2
+    ring = np.digitize(distance, bins) - 1
+    filled = [i for i in range(len(middle)) if (ring == i).any()]
+    ax.axvspan(0, core, color="#bbbbbb", alpha=0.35, lw=0)
+    ax.axvspan(core, radius, color="#e46a3c", alpha=0.12, lw=0)
+    ax.plot(middle[filled], [alive[ring == i].mean() for i in filled], color="#a3172b", lw=2,
+            label="fraction of cells alive")
+    ax.plot(middle[filled], [food[ring == i].mean() for i in filled], color="#257de0", lw=2,
+            label="nutrient around the cells")
+    ax.axhline(STARVE_THRESHOLD, color="#257de0", lw=1, ls=":")
+    ax.text(5, STARVE_THRESHOLD + 0.015, f"starve threshold {STARVE_THRESHOLD}", fontsize=8)
+    ax.text(core / 2, 1.04, f"necrotic core\n{core:.0f} um", ha="center", fontsize=9)
+    ax.text((core + radius) / 2, 1.04, f"living rim\n{radius - core:.0f} um", ha="center", fontsize=9)
+    ax.set_ylim(0, 1.2)
+    ax.set_xlim(0, radius + 10)
+    ax.set_xlabel("distance from centre (um)")
+    ax.set_title("Centre to edge")
+    ax.legend(frameon=False, fontsize=8, loc="center left")
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     WATCH_COUNTS = (2, 8, 50, 500, 2000, TARGET_CELLS)
     FRAME_EVERY_HOURS = 3
@@ -383,6 +455,7 @@ if __name__ == "__main__":
         ax.set_xlabel("um")
         ax.set_ylabel("um")
     fig.savefig("snapshot.png", dpi=150)
+    draw_summary(run, "summary.png", VIEW)
 
     counts = [c for c in WATCH_COUNTS if c in run["snapshots"]]
     fig, axes = plt.subplots(1, len(counts), figsize=(3.2 * len(counts) + 1, 3.6),
@@ -412,7 +485,7 @@ if __name__ == "__main__":
           f"living rim width {end['rim_width']:.0f} um")
     if run["hit_edge"]:
         print("Stopped early because a cell touched the edge of the box")
-    print("Saved results.csv, tracked_variables.png, snapshot.png, over_time.png and growth.gif")
+    print("Saved results.csv, tracked_variables.png, snapshot.png, summary.png, over_time.png and growth.gif")
 
     if SHOW_WINDOWS:
         print("Showing the plots. Close the windows to finish.")
