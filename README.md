@@ -33,6 +33,7 @@ These are saved in the same folder:
 - `results.csv`: numbers every hour (cell count, living, dead, spheroid radius, necrotic core radius, rim width, average speed)
 - `tracked_variables.png`: those numbers plotted over time
 - `snapshot.png`: the spheroid at the end next to the nutrient map
+- `summary.png`: the spheroid at the end with each living cell colored by the nutrient around it, the nutrient map with contour lines, and a centre-to-edge profile of living cells and nutrient
 - `over_time.png`: the spheroid at a few cell counts
 - `growth.gif`: animation of the whole run
 
