@@ -178,6 +178,9 @@ def feed(cells, nutrients):
              / np.bincount(owner, minlength=len(alive)))
     u -= np.bincount(point, weights=share * fraction[owner], minlength=u.size)
     np.maximum(u, 0, out=u)
+    if FRESH_EDGE:
+        nutrients[0, :] = nutrients[-1, :] = NUTRIENT_START
+        nutrients[:, 0] = nutrients[:, -1] = NUTRIENT_START
 
     cells["food"][alive] = level
     starve = np.where(level < STARVE_THRESHOLD, cells["starve"][alive] + DT, 0.0)
@@ -202,32 +205,35 @@ def diffuse(cells, nutrients):
     p = np.concatenate([index[1:, :].ravel(), index[:, 1:].ravel()])
     q = np.concatenate([index[:-1, :].ravel(), index[:, :-1].ravel()])
 
-    n = GRID_N * GRID_N
-    edge = np.zeros((GRID_N, GRID_N))
+    fixed = np.zeros((GRID_N, GRID_N), dtype=bool)
     if FRESH_EDGE:
-        edge[0, :] += rate * permeability[0, :]
-        edge[-1, :] += rate * permeability[-1, :]
-        edge[:, 0] += rate * permeability[:, 0]
-        edge[:, -1] += rate * permeability[:, -1]
-    edge = edge.ravel()
+        fixed[0, :] = fixed[-1, :] = fixed[:, 0] = fixed[:, -1] = True
+    fixed = fixed.ravel()
     linked = between > 0
     p, q, between = p[linked], q[linked], between[linked]
-    free = edge > 0
+    inner = ~fixed[p] & ~fixed[q]
+    to_edge = fixed[q] & ~fixed[p]
+    from_edge = fixed[p] & ~fixed[q]
+    n = GRID_N * GRID_N
+    source = (np.bincount(p[to_edge], between[to_edge], n)
+              + np.bincount(q[from_edge], between[from_edge], n))
+    p, q, between = p[inner], q[inner], between[inner]
+    free = source > 0
     free[p] = True
     free[q] = True
     number = np.cumsum(free) - 1
     m = int(free.sum())
-    if m == 0:
-        return
-    p, q = number[p], number[q]
-    diagonal = 1 + edge[free] + np.bincount(p, between, m) + np.bincount(q, between, m)
-    rows = np.concatenate([p, q, np.arange(m)])
-    cols = np.concatenate([q, p, np.arange(m)])
-    values = np.concatenate([-between, -between, diagonal])
-    matrix = sparse.csc_matrix((values, (rows, cols)), shape=(m, m))
-    solver = splu(matrix, permc_spec="MMD_AT_PLUS_A", options={"SymmetricMode": True})
     u = nutrients.reshape(-1)
-    u[free] = np.maximum(solver.solve(u[free] + edge[free] * NUTRIENT_START), 0)
+    if m > 0:
+        p, q = number[p], number[q]
+        diagonal = 1 + source[free] + np.bincount(p, between, m) + np.bincount(q, between, m)
+        rows = np.concatenate([p, q, np.arange(m)])
+        cols = np.concatenate([q, p, np.arange(m)])
+        values = np.concatenate([-between, -between, diagonal])
+        matrix = sparse.csc_matrix((values, (rows, cols)), shape=(m, m))
+        solver = splu(matrix, permc_spec="MMD_AT_PLUS_A", options={"SymmetricMode": True})
+        u[free] = np.maximum(solver.solve(u[free] + source[free] * NUTRIENT_START), 0)
+    u[fixed] = NUTRIENT_START
 
 
 def measure(cells, hour):
